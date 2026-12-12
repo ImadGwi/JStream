@@ -1,0 +1,22 @@
+[package]
+name = "jstream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "JStream: native desktop viewer for very large JSON files."
+
+[[bin]]
+name = "jstream"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+large-json-core = { path = "../core" }
+rfd = "0.18"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

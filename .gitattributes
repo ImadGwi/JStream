@@ -1,0 +1,26 @@
+# Normalize text files to LF in the repository, regardless of the developer OS.
+* text=auto eol=lf
+
+# Source and configuration
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.lock text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE-* text eol=lf
+
+# Binary assets and published executables
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.exe binary
+*.msi binary
+*.dll binary
+*.lib binary

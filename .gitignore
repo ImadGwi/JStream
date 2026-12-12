@@ -1,0 +1,97 @@
+# ---------------------------------------------------------------------------
+# JStream repository ignore rules
+# Keep source, assets, docs, the version feed, Cargo.lock, and licenses.
+# ---------------------------------------------------------------------------
+
+# Rust build output
+/target/
+**/target/
+**/*.rs.bk
+
+# Compiler, linker, and debugger artifacts
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.o
+*.a
+*.dll
+*.dylib
+*.so
+*.exe
+*.msi
+*.app
+*.dSYM/
+
+# Build and packaging output
+/dist/
+/out/
+/build/
+/release/
+/artifacts/
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+
+# Internal planning notes, reports, and instructions
+/agent/
+
+# Local scratch space and large test files
+/scratch/
+/playground/
+/local/
+/test-data/
+/samples/
+/tmp/
+*.ndjson
+*.jsonl
+
+# Logs and traces
+*.log
+logs/
+*.profraw
+*.profdata
+perf.data
+perf.data.*
+
+# Test and coverage reports
+/coverage/
+*.lcov
+tarpaulin-report.html
+/nextest/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+.project
+.settings/
+.classpath
+
+# Operating-system metadata
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Windows crash dumps and temporary files
+*.dmp
+*.tmp
+*.temp
+~$*

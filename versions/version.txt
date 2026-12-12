@@ -1,0 +1,7 @@
+# JStream version feed
+# Read by the app once per day from:
+# https://raw.githubusercontent.com/ImadGwi/JStream/main/versions/version.txt
+#
+# One release per line, oldest first:
+# version=<major.minor.patch>,date=<yyyy-mm-dd>
+version=1.0.0,date=2026-12-12
