@@ -124,13 +124,16 @@ impl Scanner {
             RootKind::Scalar => Phase::Scalar,
             RootKind::Empty => Phase::Start,
         };
+        // A resumed scalar always starts at the first significant byte of the
+        // record, so the span must be open from that byte onward.
+        let record_start = (root == RootKind::Scalar).then_some(offset);
         Self {
             root,
             phase,
             depth: 0,
             in_string: false,
             escaped: false,
-            record_start: None,
+            record_start,
             last_significant: offset,
             finished: false,
         }
@@ -495,5 +498,21 @@ mod tests {
         assert_eq!(spans.len(), 2);
         assert_eq!(text(json, &spans[0]), r#"{"b":2}"#);
         assert_eq!(text(json, &spans[1]), r#"{"c":3}"#);
+    }
+
+    #[test]
+    fn resume_reports_a_scalar_from_its_start_even_after_leading_space() {
+        let json = b"  \"hello\"  \n";
+        let (_, full) = scan_all(json);
+        let start = full[0].start;
+        assert_eq!(start, 2);
+
+        let mut scanner = Scanner::resume(RootKind::Scalar, start);
+        let mut spans = Vec::new();
+        scanner.feed(start, &json[start as usize..], &mut |span| spans.push(span));
+        scanner.finish(json.len() as u64, &mut |span| spans.push(span));
+
+        assert_eq!(spans, full);
+        assert_eq!(text(json, &spans[0]), "\"hello\"");
     }
 }

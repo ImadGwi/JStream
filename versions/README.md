@@ -26,11 +26,14 @@ Rules:
 
 To publish a release:
 
-1. Bump `version` in the workspace `Cargo.toml`.
+1. Bump `version` in the workspace `Cargo.toml` and update `CHANGELOG.md`,
+   `version.md`, and `README.md`.
 2. Add a new `version=...,date=...` line to `versions/version.txt`.
-3. Build the release executable.
-4. Create a GitHub Release and attach the executable.
-5. Commit and push `versions/version.txt`.
+3. Commit and push the changes.
+4. Create and push a `v*` tag (for example `v1.1.0`). The GitHub Actions
+   workflow tests both platforms, builds the release binaries, and publishes
+   `jstream.exe`, `jstream-linux-x86_64.tar.gz`, and `SHA256SUMS.txt` to the
+   GitHub Release for that tag.
 
 The check is silent when the machine is offline or the feed is unavailable. A
 failed check is retried on the next launch after the daily interval.

@@ -10,15 +10,18 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use large_json_core::sidecar;
 use large_json_core::{
-    open_file, FileIdentity, FileSource, IndexEvent, IndexEventReceiver, IndexProgress, Indexer,
-    IndexerConfig, NodeSpan, Outline, RecordSpan, RecordSummary, RootKind, Settings, SharedIndex,
-    SharedSource, SparseIndex, StoreConfig, DEFAULT_OUTLINE_LIMIT,
+    open_file, validate_record_text, write_edited_file, EditWrite, FileIdentity, FileSource,
+    IndexEvent, IndexEventReceiver, IndexProgress, Indexer, IndexerConfig, NodeSpan, Outline,
+    RecordSpan, RecordSummary, RootKind, Settings, SharedIndex, SharedSource, SparseIndex,
+    StoreConfig, DEFAULT_OUTLINE_LIMIT, EDIT_LIMIT,
 };
 
 use crate::store_worker::{NodeValue, StoreCommand, StoreReply, StoreWorker, NODE_TEXT_LIMIT};
@@ -91,6 +94,85 @@ impl ProgressView {
     }
 }
 
+/// Editing state of one record in the detail panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditPhase {
+    /// Record text has been requested from the record worker.
+    Loading,
+    /// Text is loaded and can be edited.
+    Ready,
+    /// The edited file is being written in the background.
+    Saving,
+    /// Loading the record text failed.
+    Failed,
+}
+
+enum EditEvent {
+    Progress { done: u64, total: u64 },
+    Finished(Result<EditOutcome, String>),
+}
+
+enum EditOutcome {
+    Saved {
+        write: EditWrite,
+        source: SharedSource,
+    },
+    Cancelled,
+}
+
+/// In-panel editor for one record.
+pub struct EditSession {
+    /// Record being edited.
+    pub record: u64,
+    /// Span replaced on save. For an object-root file this includes the key.
+    pub span: RecordSpan,
+    /// Text as loaded from the file.
+    pub original: String,
+    /// Current text in the text box.
+    pub text: String,
+    /// Current editing state.
+    pub phase: EditPhase,
+    /// Validation, load or save error.
+    pub error: Option<String>,
+    /// Informational message, such as a cancelled save.
+    pub message: Option<String>,
+    /// Bytes written and total size of the replaced file while saving.
+    pub progress: Option<(u64, u64)>,
+    /// True while a save cancellation has been requested.
+    pub cancelling: bool,
+    /// Requests keyboard focus for the editor once.
+    pub focus_requested: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    events: Option<Receiver<EditEvent>>,
+}
+
+impl EditSession {
+    fn loading(record: u64, span: RecordSpan) -> Self {
+        Self {
+            record,
+            span,
+            original: String::new(),
+            text: String::new(),
+            phase: EditPhase::Loading,
+            error: None,
+            message: None,
+            progress: None,
+            cancelling: false,
+            focus_requested: false,
+            cancel: None,
+            events: None,
+        }
+    }
+}
+
+impl Drop for EditSession {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One open file.
 pub struct Document {
     /// Stable tab identifier, used for egui widget IDs.
@@ -152,6 +234,12 @@ pub struct Document {
     pub error: Option<String>,
     /// Text waiting to be copied to the clipboard.
     pub clipboard: Option<String>,
+    /// In-panel editor, when a record is being edited.
+    pub edit: Option<EditSession>,
+    /// Message describing the most recent save or re-index after an edit.
+    pub edit_notice: Option<String>,
+    pending_edit_notice: Option<String>,
+    checkpoint_interval: u64,
     /// True while this tab is the active one.
     pub active: bool,
     /// True when the file changed on disk since it was opened.
@@ -260,6 +348,10 @@ impl Document {
             broken: HashSet::new(),
             error: None,
             clipboard: None,
+            edit: None,
+            edit_notice: None,
+            pending_edit_notice: None,
+            checkpoint_interval: settings.checkpoint_interval,
             active: true,
             changed: false,
             change_dismissed: false,
@@ -271,12 +363,16 @@ impl Document {
     }
 
     fn start_store(&mut self, settings: &Settings) {
-        self.epoch = self.epoch.wrapping_add(1);
         self.store_config = StoreConfig {
             large_record_threshold: settings.large_record_threshold,
             outline_child_limit: DEFAULT_OUTLINE_LIMIT,
         };
         self.budget_limit = settings.tab_cache_bytes;
+        self.start_store_configured();
+    }
+
+    fn start_store_configured(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.store = StoreWorker::start(
             self.source.clone(),
             self.index.clone(),
@@ -319,15 +415,175 @@ impl Document {
             || !self.requested_nodes.is_empty()
     }
 
+    /// True while a record is being loaded for editing or an edit is being saved.
+    pub fn is_editing(&self) -> bool {
+        matches!(
+            self.edit.as_ref().map(|session| session.phase),
+            Some(EditPhase::Loading | EditPhase::Saving)
+        )
+    }
+
+    /// True while the selected record can be opened in the editor.
+    pub fn can_edit(&self) -> bool {
+        self.progress.complete && !self.changed && self.edit.is_none()
+    }
+
     /// Polls index and record events without blocking.
     pub fn poll_events(&mut self) {
         self.poll_store();
+        self.poll_edit();
         while let Some(event) = self
             .events
             .as_ref()
             .and_then(|events| events.try_recv().ok())
         {
             self.handle_event(event);
+        }
+    }
+
+    fn poll_edit(&mut self) {
+        let mut finished = None;
+        if let Some(session) = &mut self.edit {
+            if let Some(events) = &session.events {
+                for event in events.try_iter() {
+                    match event {
+                        EditEvent::Progress { done, total } => {
+                            session.progress = Some((done, total));
+                        }
+                        EditEvent::Finished(result) => finished = Some(result),
+                    }
+                }
+            }
+        }
+        let Some(result) = finished else {
+            return;
+        };
+        let Some(record) = self.edit.as_ref().map(|session| session.record) else {
+            return;
+        };
+
+        match result {
+            Ok(EditOutcome::Saved { write, source }) => {
+                self.edit = None;
+                self.finish_saved_edit(record, write, source);
+            }
+            Ok(EditOutcome::Cancelled) => {
+                if let Some(session) = self.edit.as_mut() {
+                    session.phase = EditPhase::Ready;
+                    session.cancelling = false;
+                    session.progress = None;
+                    session.cancel = None;
+                    session.events = None;
+                    session.message =
+                        Some("Save cancelled. The original file is unchanged.".to_string());
+                }
+            }
+            Err(error) => {
+                if let Some(session) = self.edit.as_mut() {
+                    session.phase = EditPhase::Ready;
+                    session.cancelling = false;
+                    session.progress = None;
+                    session.cancel = None;
+                    session.events = None;
+                    session.error = Some(format!("Could not save: {error}"));
+                }
+            }
+        }
+    }
+
+    fn finish_saved_edit(&mut self, record: u64, write: EditWrite, source: SharedSource) {
+        if let Some(mut indexer) = self.indexer.take() {
+            indexer.cancel();
+        }
+        self.events = None;
+        self.store = None;
+
+        // Drop the old sidecar off the UI thread. The new file has a new
+        // identity anyway, so even a failed cleanup cannot load a stale index.
+        let old_path = self.path.clone();
+        let old_identity = self.identity;
+        let _ = thread::Builder::new()
+            .name("json-sidecar-remove".to_string())
+            .spawn(move || {
+                let _ = sidecar::remove(&old_path, old_identity);
+            });
+
+        self.source = source;
+        self.identity = write.identity;
+        self.changed = false;
+        self.change_dismissed = false;
+        self.error = None;
+
+        // Rewind the sparse index to the closest checkpoint at or before the
+        // edited record, then let the background indexer rescan only from
+        // that checkpoint to the end of the file.
+        let mut snapshot = self.index.snapshot();
+        let resume_record = snapshot.rewind_to_record(record);
+        let (records, bytes_scanned) = (snapshot.record_count(), snapshot.bytes_scanned());
+        self.index = SharedIndex::from_index(snapshot);
+
+        self.progress.bytes_scanned = bytes_scanned;
+        self.progress.total_bytes = write.new_total;
+        self.progress.records = records;
+        self.progress.elapsed = Duration::ZERO;
+        self.progress.complete = false;
+        self.progress.failed = None;
+
+        self.summaries.clear();
+        self.spans.clear();
+        self.outlines.clear();
+        self.nodes.clear();
+        self.root_nodes.clear();
+        self.expanded.clear();
+        self.expanded_records.clear();
+        self.pending_expand.clear();
+        self.requested_summaries.clear();
+        self.requested_outlines.clear();
+        self.requested_nodes.clear();
+        self.requested_roots.clear();
+        self.broken.clear();
+        self.snapshot.clear();
+        self.selected = Some(record);
+        self.selected_path = Some(format!("$[{}]", record + 1));
+        self.pending_record = Some(record);
+        self.edit_notice = Some(format!(
+            "Saved record {}. Reindexing from record {}…",
+            record + 1,
+            resume_record + 1
+        ));
+        self.pending_edit_notice = Some(format!(
+            "Saved record {}. Index updated from record {}.",
+            record + 1,
+            resume_record + 1
+        ));
+
+        self.generation = self.generation.wrapping_add(1);
+        let config = IndexerConfig {
+            generation: self.generation,
+            checkpoint_interval: self.checkpoint_interval,
+            ..IndexerConfig::default()
+        };
+        match Indexer::start_with_index(self.source.clone(), self.index.clone(), config) {
+            Ok((indexer, events)) => {
+                self.indexer = Some(indexer);
+                self.events = Some(events);
+            }
+            Err(error) => {
+                self.pending_edit_notice = None;
+                self.progress.failed = Some(format!("Could not restart indexing: {error}"));
+                self.edit_notice = Some(format!(
+                    "Saved record {}, but the index could not be restarted.",
+                    record + 1
+                ));
+            }
+        }
+
+        // The final sidecar save after reindexing should not be throttled.
+        self.last_sidecar_save = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap_or_else(Instant::now);
+        if self.active {
+            self.start_store_configured();
         }
     }
 
@@ -446,6 +702,35 @@ impl Document {
                 Ok(text) => self.clipboard = Some(text),
                 Err(error) => self.error = Some(format!("Could not copy the value: {error}")),
             },
+            StoreReply::EditText {
+                epoch,
+                number,
+                span,
+                result,
+            } if epoch == self.epoch => {
+                if let Some(session) = self.edit.as_mut() {
+                    if session.record == number && session.phase == EditPhase::Loading {
+                        if let Some(span) = span {
+                            session.span = span;
+                        }
+                        match result {
+                            Ok(text) => {
+                                session.original = text.clone();
+                                session.text = text;
+                                session.phase = EditPhase::Ready;
+                                session.focus_requested = true;
+                                session.error = None;
+                            }
+                            Err(error) => {
+                                session.phase = EditPhase::Failed;
+                                session.error = Some(format!(
+                                    "Could not open this record for editing: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -490,6 +775,9 @@ impl Document {
                 self.apply_progress(progress);
                 self.events = None;
                 self.indexer = None;
+                if let Some(notice) = self.pending_edit_notice.take() {
+                    self.edit_notice = Some(notice);
+                }
                 self.save_sidecar();
             }
             IndexEvent::Failed {
@@ -499,6 +787,12 @@ impl Document {
                 self.progress.failed = Some(message);
                 self.events = None;
                 self.indexer = None;
+                if self.pending_edit_notice.take().is_some() {
+                    self.edit_notice = Some(
+                        "The edit was saved, but updating the index failed. Reload the tab."
+                            .to_string(),
+                    );
+                }
             }
             IndexEvent::Cancelled { generation } if generation == self.generation => {
                 self.events = None;
@@ -544,6 +838,14 @@ impl Document {
         self.indexer = None;
         self.events = None;
         self.active = false;
+        // A pending text request lives on the worker that is about to stop.
+        // Nothing has been shown to the user yet, so discarding it is safe.
+        if matches!(
+            self.edit.as_ref().map(|session| session.phase),
+            Some(EditPhase::Loading)
+        ) {
+            self.edit = None;
+        }
 
         if !self.summaries.is_empty() {
             let mut summaries: Vec<(u64, RecordSummary)> = self
@@ -575,6 +877,7 @@ impl Document {
     /// background.
     pub fn activate(&mut self, settings: &Settings) {
         self.active = true;
+        self.checkpoint_interval = settings.checkpoint_interval;
         self.pending_scroll_offset = Some(self.scroll_offset);
         self.pending_record = None;
         if self.store.is_none() {
@@ -606,6 +909,7 @@ impl Document {
 
     /// Applies new settings to the tab.
     pub fn update_settings(&mut self, settings: &Settings) {
+        self.checkpoint_interval = settings.checkpoint_interval;
         self.store_config = StoreConfig {
             large_record_threshold: settings.large_record_threshold,
             outline_child_limit: DEFAULT_OUTLINE_LIMIT,
@@ -852,8 +1156,161 @@ impl Document {
         let _ = self.send(StoreCommand::Copy { number, node });
     }
 
+    /// Opens the selected record in the in-panel editor.
+    ///
+    /// Editing is only offered when the index is complete and the file has not
+    /// changed on disk. The raw record text is loaded by the background worker.
+    pub fn start_edit(&mut self) {
+        if self.edit.is_some() {
+            return;
+        }
+        if !self.progress.complete {
+            self.edit_notice = Some("Wait for indexing to finish before editing.".to_string());
+            return;
+        }
+        if self.changed {
+            self.edit_notice =
+                Some("Reload the file before editing; it changed on disk.".to_string());
+            return;
+        }
+        let Some(number) = self.selected else {
+            return;
+        };
+        let Some(span) = self.span(number) else {
+            self.request_summary(number);
+            return;
+        };
+
+        let sent = self.send(StoreCommand::EditText {
+            epoch: self.epoch,
+            number,
+            max_bytes: EDIT_LIMIT,
+        });
+        if sent {
+            self.edit_notice = None;
+            self.edit = Some(EditSession::loading(number, span));
+        } else {
+            self.error =
+                Some("Could not start editing: the record reader is not running.".to_string());
+        }
+    }
+
+    /// Validates the edited text and starts saving it in the background.
+    ///
+    /// Validation errors stay in the editor so the user can fix them. If the
+    /// text is unchanged the editor closes without touching the file.
+    pub fn confirm_edit(&mut self) {
+        let Some(session) = self.edit.as_ref() else {
+            return;
+        };
+        if session.phase != EditPhase::Ready {
+            return;
+        }
+
+        let normalized = match validate_record_text(self.progress.root, &session.text, EDIT_LIMIT) {
+            Ok(text) => text,
+            Err(error) => {
+                if let Some(session) = self.edit.as_mut() {
+                    session.error = Some(error);
+                }
+                return;
+            }
+        };
+        let unchanged = normalized == session.original.trim();
+        let span = session.span;
+        if unchanged {
+            self.edit = None;
+            self.edit_notice = Some("No changes to save.".to_string());
+            return;
+        }
+
+        let path = self.path.clone();
+        let source = self.source.clone();
+        let expected = self.identity;
+        let new_bytes = normalized.into_bytes();
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+
+        let spawned = thread::Builder::new()
+            .name("json-edit-save".to_string())
+            .spawn(move || {
+                let mut last_report = Instant::now();
+                let result = write_edited_file(
+                    &path,
+                    &source,
+                    expected,
+                    span,
+                    &new_bytes,
+                    &thread_cancel,
+                    |done, total| {
+                        if done == total || last_report.elapsed() >= Duration::from_millis(80) {
+                            last_report = Instant::now();
+                            let _ = sender.send(EditEvent::Progress { done, total });
+                        }
+                    },
+                );
+                let finished: Result<EditOutcome, String> = match result {
+                    Ok(Some(write)) => match open_file(&path) {
+                        Ok(disk) => {
+                            let source: SharedSource = Arc::new(disk);
+                            Ok(EditOutcome::Saved { write, source })
+                        }
+                        Err(error) => Err(format!(
+                            "the edit was saved, but the file could not be reopened ({error}); reload the tab"
+                        )),
+                    },
+                    Ok(None) => Ok(EditOutcome::Cancelled),
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = sender.send(EditEvent::Finished(finished));
+            });
+
+        if let Some(session) = self.edit.as_mut() {
+            match spawned {
+                Ok(_handle) => {
+                    session.phase = EditPhase::Saving;
+                    session.error = None;
+                    session.message = None;
+                    session.progress = None;
+                    session.cancelling = false;
+                    session.cancel = Some(cancel);
+                    session.events = Some(receiver);
+                }
+                Err(error) => {
+                    session.error = Some(format!("Could not start saving: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Cancels editing, or asks a running save to stop.
+    ///
+    /// A cancelled save deletes its temporary file and leaves the original
+    /// untouched; the edited text stays in the editor so nothing is lost.
+    pub fn cancel_edit(&mut self) {
+        let Some(session) = self.edit.as_mut() else {
+            return;
+        };
+        if session.phase == EditPhase::Saving {
+            if let Some(cancel) = &session.cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            session.cancelling = true;
+            session.message = Some("Cancelling the save…".to_string());
+        } else {
+            self.edit = None;
+        }
+    }
+
     /// Selects a record and schedules the list to scroll to it.
+    ///
+    /// Selection is locked while the editor is open so typed text can never be
+    /// applied to a different record.
     pub fn select(&mut self, number: u64) {
+        if self.edit.is_some() {
+            return;
+        }
         self.selected = Some(number);
         self.selected_path = Some(format!("$[{}]", number + 1));
         self.pending_record = Some(number);
@@ -862,6 +1319,9 @@ impl Document {
 
     /// Selects a record and one node path without moving the list.
     pub fn select_path(&mut self, number: u64, path: String) {
+        if self.edit.is_some() {
+            return;
+        }
         self.selected = Some(number);
         self.selected_path = Some(path);
         self.pending_record = None;
@@ -870,6 +1330,9 @@ impl Document {
 
     /// Selects a record when its span is already known (used by search).
     pub fn select_span(&mut self, number: u64, span: RecordSpan) {
+        if self.edit.is_some() {
+            return;
+        }
         self.remember_span(number, span);
         self.selected = Some(number);
         self.selected_path = Some(format!("$[{}]", number + 1));
@@ -878,6 +1341,9 @@ impl Document {
 
     /// Jumps to a record, clamped to the known range.
     pub fn goto(&mut self, number: u64) {
+        if self.edit.is_some() {
+            return;
+        }
         let count = self.progress.records;
         if count == 0 {
             return;
@@ -1007,6 +1473,103 @@ mod tests {
 
         document.activate(&settings);
         assert!(document.selected.is_some());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edits_a_record_saves_the_file_and_reindexes_only_the_suffix() {
+        let path = temp_json(
+            "edit",
+            br#"[{"n":0},{"n":1},{"n":2},{"n":3},{"n":4},{"n":5}]"#,
+        );
+        let settings = Settings {
+            checkpoint_interval: 2,
+            ..Settings::default()
+        };
+        let mut document = Document::open(path.clone(), 1, 1, &settings).unwrap();
+
+        fn wait(document: &mut Document, mut done: impl FnMut(&mut Document) -> bool) {
+            let started = Instant::now();
+            while !done(document) && started.elapsed() < Duration::from_secs(10) {
+                document.poll_events();
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(done(document), "timed out waiting for the document");
+        }
+
+        wait(&mut document, |document| document.progress.complete);
+        assert_eq!(document.record_count(), 6);
+        document.select(2);
+        wait(&mut document, |document| {
+            document.span(2).is_some() && document.summary(2).is_some()
+        });
+
+        document.start_edit();
+        wait(&mut document, |document| {
+            document
+                .edit
+                .as_ref()
+                .is_some_and(|session| session.phase == EditPhase::Ready)
+        });
+        {
+            let session = document.edit.as_mut().unwrap();
+            assert_eq!(session.record, 2);
+            assert_eq!(session.original, r#"{"n":2}"#);
+            session.text = r#"{"n":2,"edited":"a longer value"}"#.to_string();
+        }
+
+        // While the editor is open, selecting another record is ignored so the
+        // edited text cannot be saved over the wrong span.
+        document.select(4);
+        assert_eq!(document.selected, Some(2));
+
+        document.confirm_edit();
+        assert!(document
+            .edit
+            .as_ref()
+            .is_some_and(|session| session.phase == EditPhase::Saving));
+
+        wait(&mut document, |document| {
+            document.edit.is_none() && document.progress.complete
+        });
+
+        let expected =
+            br#"[{"n":0},{"n":1},{"n":2,"edited":"a longer value"},{"n":3},{"n":4},{"n":5}]"#;
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(document.record_count(), 6);
+        assert_eq!(document.selected, Some(2));
+        assert_eq!(document.progress.bytes_scanned, expected.len() as u64);
+        assert!(document.progress.failed.is_none());
+        assert!(document
+            .edit_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Index updated from record 3")));
+
+        let mut scanner = large_json_core::Scanner::new();
+        let mut spans = Vec::new();
+        scanner.feed(0, expected, &mut |span| spans.push(span));
+        scanner.finish(expected.len() as u64, &mut |span| spans.push(span));
+        assert_eq!(spans.len(), 6);
+
+        // Every checkpoint and record in the rebuilt suffix points at the new
+        // offsets; nothing refers to the old, shorter file.
+        let rebuilt = &document.index_snapshot();
+        assert!(rebuilt.is_complete());
+        assert_eq!(rebuilt.checkpoint_count(), 3);
+        for (number, span) in spans.iter().enumerate() {
+            assert_eq!(
+                rebuilt.locate(&document.source, number as u64).unwrap(),
+                Some(*span),
+                "record {number}"
+            );
+        }
+        assert_eq!(document.span(2), None);
+        document.request_summary(2);
+        wait(&mut document, |document| {
+            document.span(2).is_some() && document.summary(2).is_some()
+        });
+        assert_eq!(document.span(2), Some(spans[2]));
 
         let _ = fs::remove_file(&path);
     }

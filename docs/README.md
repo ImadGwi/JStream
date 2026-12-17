@@ -13,7 +13,7 @@ JStream is written in Rust and runs on **Windows** and **Linux**. It uses a
 native GPU-rendered UI (no web view, no browser runtime), reads the file with
 positional I/O, and never loads the whole document into memory.
 
-This is the full documentation for **JStream 1.0.0**. The repository landing page
+This is the full documentation for **JStream 1.1.0**. The repository landing page
 is [`../README.md`](../README.md).
 
 ---
@@ -30,8 +30,9 @@ file as a stream of bytes on disk:
   instead of an offset for every record.
 - It reads only the records you can see, plus a small prefetch window, into a
   byte-budgeted cache.
-- It runs indexing, record loading, search, conversion, and sidecar writes on
-  background threads, so the UI thread never waits on file I/O.
+- It runs indexing, record loading, search, conversion, atomic record editing,
+  and sidecar writes on background threads, so the UI thread never waits on file
+  I/O.
 
 The result is a viewer that starts in milliseconds, uses a bounded amount of
 memory, and stays smooth on files that would exhaust a normal editor.
@@ -119,6 +120,56 @@ objects and arrays. **Copy value** copies the selected record, and **Copy path**
 copies the JSON-style breadcrumb path to the clipboard. Objects larger than
 32 MiB are reported instead of being copied partially.
 
+### Edit a record
+
+When a record is selected in the detail panel, the **Edit** button opens its
+exact JSON text in a selectable, editable text area. The editor is available
+once indexing has finished and the file has not changed on disk.
+
+- **Confirm save** validates the text, saves the file, and closes the editor.
+- **Cancel** discards the edit without touching the file.
+- While saving, a progress bar shows bytes copied and **Cancel save** stops the
+  operation. A cancelled or failed save removes the temporary file and leaves
+  the original untouched.
+- **Selection is locked** while the editor is open so typed text can never be
+  applied to a different record. Search and Go to record are also paused until
+  the editor closes.
+
+Validation rules keep the file's top-level structure intact:
+
+| File root | What the edited text must be |
+|---|---|
+| Top-level array | One complete JSON value (object, array, string, number, boolean, or null). |
+| Top-level object | One `"key": value` member, including the key. Duplicate members such as `"a": 1, "a": 2` are rejected. |
+| Single scalar | One JSON string, number, boolean, or null; it cannot become an object or array. |
+
+Records up to 4 MiB can be edited. Larger records, records that are not valid
+UTF-8, and files that are still indexing or have changed on disk are refused
+with a clear message instead of being partially loaded.
+
+How saving works:
+
+1. JStream copies the bytes before the record, writes the new record text, and
+   copies the bytes after it into a temporary file in the same folder, in
+   bounded chunks.
+2. The temporary file is flushed and synced. Before replacing the original,
+   JStream re-checks both its open handle and the on-disk file identity. If the
+   file changed externally since the editor opened, the save is refused.
+3. The temporary file is renamed over the original. On Unix the parent folder
+   is also synced.
+4. The sparse index is rewound to the nearest checkpoint at or before the
+   edited record and the background indexer rescans only from that checkpoint
+   to the end of the file. Earlier checkpoints are kept; records before that
+   checkpoint are never scanned again. With the default interval of 1,024
+   records, at most 1,023 records before the edited record are rescanned.
+5. Record caches, expanded state, and old spans are cleared, the old sidecar is
+   removed, and the selected record is reloaded at its new offset. A new
+   sidecar is saved under the edited file's new identity.
+
+A notice in the toolbar reports when the edit was saved and which record the
+index resumed from. The running version is shown at the bottom right of the
+status bar and as **JStream version** in **Settings**.
+
 ### Find next and Find previous
 
 The search bar searches the open file without loading it all. Type a value in
@@ -162,7 +213,9 @@ The status bar shows:
 - conversion progress while NDJSON conversion runs;
 - memory used versus the current budget;
 - the number of records that did not look like valid JSON;
-- the file path, or how many records are snapshotted for an inactive tab.
+- the file path, or how many records are snapshotted for an inactive tab;
+- the running JStream version at the bottom right; the same version appears as
+  **JStream version** in **Settings**.
 
 ### Memory settings
 
@@ -244,6 +297,7 @@ Each release is one line:
 
 ```text
 version=1.0.0,date=2026-12-12
+version=1.1.0,date=2026-12-18
 ```
 
 Blank lines and `#` comments are ignored. The app reads every line, selects the
@@ -321,10 +375,18 @@ pretty-printed; compact and pretty JSON are both supported.
 6. **Memory manager.** A global budget is divided across active and inactive
    tabs. When the budget is exceeded, the largest inactive tab releases its
    cache first.
-7. **Background work.** Indexing, record loading, search, conversion, and
-   sidecar writes all run off the UI thread. The UI repaints only while
-   something is in progress.
-8. **Update check.** Once per day a background thread fetches the plain-text
+7. **Background work.** Indexing, record loading, search, conversion, edit
+   saves, and sidecar writes all run off the UI thread. The UI repaints only
+   while something is in progress.
+8. **Editing and partial re-indexing.** The editor validates one record with
+   strict streaming JSON deserialization, copies the unchanged prefix and suffix
+   into a temporary file in the same folder, syncs it, re-checks the file
+   identity, and atomically renames it over the original. `SparseIndex` keeps a
+   checkpoint every N records; after an edit it drops the checkpoint block
+   containing the edited record and every later block, but keeps all earlier
+   checkpoints. The indexer resumes from the retained checkpoint offset and
+   scans only the suffix, so records before that checkpoint are not read again.
+9. **Update check.** Once per day a background thread fetches the plain-text
    release feed, parses every line, and compares the highest version with the
    compiled version. The request has a timeout and failures are silent.
 
@@ -348,11 +410,45 @@ Converted NDJSON files are written beside the input by default. The app-data
 directory is used only when an input has no directory component and no fallback
 folder is configured.
 
-The source JSON file is never modified.
+A record save writes a temporary `*.jstream-edit-*.tmp` file in the source
+file's folder. It is removed on failure or cancellation, or renamed over the
+source after the new file is synced. The old sidecar is deleted and the rebuilt
+index is cached under the new file identity.
+
+The source JSON file is only modified by an explicit **Confirm save** in the
+record editor.
 
 ---
 
 ## Build from source
+
+### Prebuilt Linux package
+
+Each `v*` tag builds and publishes `jstream-linux-x86_64.tar.gz` (built on
+Ubuntu 24.04 x86_64) alongside `jstream.exe` for Windows. To install it:
+
+1. Open the [latest release](https://github.com/ImadGwi/JStream/releases/latest)
+   and download `jstream-linux-x86_64.tar.gz`.
+2. Extract and run it:
+
+   ```sh
+   tar -xzf jstream-linux-x86_64.tar.gz
+   chmod +x jstream
+   ./jstream
+   ```
+
+3. Install the GTK 3 and X11/Wayland runtime libraries. On Ubuntu 24.04 or newer:
+
+   ```sh
+   sudo apt-get update
+   sudo apt-get install -y libgtk-3-0t64 libxkbcommon-x11-0 \
+     libwayland-client0 libx11-6 libxcursor1 libxi6 libxrandr2 \
+     libxcb-render0 libxcb-shape0 libxcb-xfixes0
+   ```
+
+   On older Ubuntu/Debian releases use `libgtk-3-0` instead of
+   `libgtk-3-0t64`. If your distribution uses different package names, install
+   its GTK 3 runtime equivalent or build from source.
 
 ### Requirements
 
@@ -378,6 +474,11 @@ cargo run --release -p jstream
 
 Always use `--release`. Debug builds are dramatically slower when scanning
 large files.
+
+On Linux the executable is written to `target/release/jstream`. Pushing a `v*`
+tag runs the Windows and Linux test/build matrix and publishes both
+`jstream.exe` and `jstream-linux-x86_64.tar.gz` to the GitHub Release for that
+tag through `.github/workflows/ci.yml`.
 
 ### Windows executable icon
 
@@ -406,22 +507,24 @@ cargo test --all
 ```
 
 The test suite covers the file source, chunk reader, scanner, sparse index,
-indexer, record store, value/outline handling, memory manager, search (forward
-and backward), settings, session, sidecar, NDJSON converter, version-feed
-parsing, and the app's formatting and document helpers.
+indexer, record store, atomic editor, partial re-indexing after edits,
+value/outline handling, memory manager, search (forward and backward), settings,
+session, sidecar, NDJSON converter, version-feed parsing, and the app's
+formatting, document, and save-lifecycle helpers.
 
 ---
 
 ## Project structure
 
 ```
-core/    file access, scanner, sparse index, record store, search,
+core/    file access, scanner, sparse index, record store, editor, search,
          memory manager, settings, session, sidecar, NDJSON converter
-app/     native UI, tabs, per-tab store worker, search UI, settings,
-         converter UI, session restore, update checker, Windows resources
+app/     native UI, tabs, per-tab store worker, editor panel, search UI,
+         settings, converter UI, session restore, update checker, resources
 assets/  JStream logo, window icon (PNG), and Windows executable icon (ICO)
 docs/    public documentation
 versions/ release feed read by the automatic update check
+.github/  Windows/Linux CI tests and tag-driven release packaging
 ```
 
 The `core` crate has no UI dependency and can be built and tested on its own.
@@ -451,7 +554,8 @@ dependency and the notable transitive crates in the `eframe`/`egui` stack.
 | Core engine: scanner, sparse index, cache, search, converter | `large-json-core` (workspace crate) |
 | Parallel record verification for search | `rayon` |
 | Fast byte scanning for search candidates | `memchr` |
-| Settings, session, and JSON persistence | `serde`, `serde_json` |
+| Settings, session, JSON validation, and edit validation | `serde`, `serde_json` |
+| Atomic record replacement and temporary edit files | `std::fs`, `std::ffi`, `std::io` |
 | File locking and cross-platform file access | `fs2`, `std::fs`, `windows-sys` |
 | Background workers and message passing | `std::thread`, `std::sync::mpsc`, `std::sync::atomic` |
 | Shared-state locking | `parking_lot` (transitive) |
@@ -465,7 +569,13 @@ dependency and the notable transitive crates in the `eframe`/`egui` stack.
 
 ## Limitations and notes
 
-- JStream is a viewer, not an editor. It does not rewrite the source file.
+- JStream is a focused record editor, not a full code editor or formatter. It
+  edits one complete top-level record at a time (up to 4 MiB), preserves the
+  top-level container type, and leaves surrounding whitespace and formatting of
+  all other bytes untouched.
+- If the file changes externally or in another tab while an editor is open, the
+  save is refused rather than overwriting the change; reload the tab to pick up
+  the new contents.
 - Top-level arrays and objects are indexed as records. Nested data is explored
   lazily through the tree.
 - Very large records stay collapsed until you expand them; this is intentional.

@@ -97,6 +97,15 @@ pub enum StoreCommand {
         /// Node to copy; `None` means the whole record value.
         node: Option<NodeSpan>,
     },
+    /// Raw text of one record, for the editor.
+    EditText {
+        /// Worker epoch.
+        epoch: u64,
+        /// Record number.
+        number: u64,
+        /// Maximum record size accepted.
+        max_bytes: usize,
+    },
     /// Apply new settings.
     Configure {
         /// Root kind of the file.
@@ -185,6 +194,17 @@ pub enum StoreReply {
     /// Text for the clipboard.
     Copied {
         /// Value or error.
+        result: Result<String, String>,
+    },
+    /// Text for the editor.
+    EditText {
+        /// Worker epoch.
+        epoch: u64,
+        /// Record number.
+        number: u64,
+        /// Span located for the record, so the editor knows which bytes to replace.
+        span: Option<RecordSpan>,
+        /// Raw record text or error.
         result: Result<String, String>,
     },
 }
@@ -376,6 +396,28 @@ fn run(
                 })();
                 usage.store(store.used_bytes(), Ordering::Relaxed);
                 let _ = replies.send(StoreReply::Copied { result });
+            }
+            StoreCommand::EditText {
+                epoch,
+                number,
+                max_bytes,
+            } => {
+                let mut located = None;
+                let result = (|| {
+                    let Some(span) = locate(&index, &source, &mut window, number)? else {
+                        return Err("the record is not indexed yet".to_string());
+                    };
+                    located = Some(span);
+                    store
+                        .record_text(span, max_bytes)
+                        .map_err(|error| error.to_string())
+                })();
+                let _ = replies.send(StoreReply::EditText {
+                    epoch,
+                    number,
+                    span: located,
+                    result,
+                });
             }
             StoreCommand::Configure {
                 root,
