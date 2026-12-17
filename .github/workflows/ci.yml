@@ -130,9 +130,12 @@ jobs:
       contents: write
 
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download release packages
         uses: actions/download-artifact@v4
         with:
+          pattern: jstream-*-package
           path: dist
           merge-multiple: true
 
