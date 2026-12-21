@@ -1,6 +1,6 @@
 # JStream version
 
-Current release: **1.1.0** (2026-12-18)
+Current release: **1.0.0** (2026-12-12)
 
 The running application, the GitHub release, and the update feed must agree.
 
@@ -21,7 +21,6 @@ Each line in that feed has the form:
 
 ```text
 version=1.0.0,date=2026-12-12
-version=1.1.0,date=2026-12-18
 ```
 
 When the highest version in the feed is newer than the running build, JStream

@@ -11,7 +11,6 @@
 #![warn(missing_docs)]
 
 pub mod chunk_reader;
-pub mod editor;
 pub mod file_source;
 pub mod index;
 pub mod indexer;
@@ -29,7 +28,6 @@ pub mod value;
 mod test_support;
 
 pub use chunk_reader::{Chunk, ChunkReader};
-pub use editor::{validate_record_text, write_edited_file, EditWrite, EDIT_LIMIT};
 pub use file_source::{
     open_file, utf8_bom_len, DiskFile, FileIdentity, FileSource, SharedSource, DEFAULT_CHUNK_SIZE,
 };

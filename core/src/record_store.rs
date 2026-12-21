@@ -375,38 +375,6 @@ impl RecordStore {
         Ok(String::from_utf8_lossy(bytes.trim_ascii()).into_owned())
     }
 
-    /// Exact raw text of one record, including the key for an object-root file.
-    ///
-    /// Used by the in-panel editor. Records larger than `max_bytes` and records
-    /// that are not valid UTF-8 are rejected with a clear error instead of
-    /// being truncated, because saving truncated text would corrupt the file.
-    pub fn record_text(&self, span: RecordSpan, max_bytes: usize) -> io::Result<String> {
-        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-        if span.len() > limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "this record is too large to edit ({} bytes, limit {max_bytes} bytes)",
-                    span.len()
-                ),
-            ));
-        }
-        let len = usize::try_from(span.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "this record is too large to edit on this machine",
-            )
-        })?;
-        let mut bytes = vec![0u8; len];
-        self.source.read_exact_at(span.start, &mut bytes)?;
-        String::from_utf8(bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "this record is not valid UTF-8 and cannot be edited as text",
-            )
-        })
-    }
-
     fn fallback_summary(number: u64, span: RecordSpan) -> RecordSummary {
         RecordSummary {
             number,
@@ -841,29 +809,6 @@ mod tests {
         let error = store.node_copy_text(0, spans[0], nested, 8).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("too large to copy"));
-    }
-
-    #[test]
-    fn record_text_returns_the_exact_span_and_enforces_limits() {
-        let json = br#"[{"a":1},{"b":"text"}]"#;
-        let (store, array_spans) = array_store(json);
-        assert_eq!(
-            store.record_text(array_spans[1], 64).unwrap(),
-            r#"{"b":"text"}"#
-        );
-
-        let error = store.record_text(array_spans[1], 4).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("too large to edit"));
-
-        let json = br#"{"name":"Ada","n":1}"#;
-        let object_spans = spans(json);
-        let mut store = RecordStore::new(MemorySource::shared(json.to_vec()), 1_000_000);
-        store.set_root_kind(RootKind::Object);
-        assert_eq!(
-            store.record_text(object_spans[0], 64).unwrap(),
-            r#""name":"Ada""#
-        );
     }
 
     #[test]

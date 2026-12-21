@@ -236,50 +236,6 @@ impl SparseIndex {
         })
     }
 
-    /// Rewinds the index so `record` and every later record will be scanned
-    /// again.
-    ///
-    /// The sparse index can only resume at a checkpoint boundary, so it drops
-    /// the suffix starting at the nearest checkpoint at or before `record`
-    /// (at most `interval - 1` records before it). Earlier checkpoints are
-    /// kept, the root kind is kept, and the index is marked incomplete.
-    /// Returns the first record that must be re-indexed.
-    ///
-    /// After a record is edited, call this with the edited record number and
-    /// hand the index to [`crate::Indexer::start_with_index`]; scanning then
-    /// starts at the retained checkpoint offset instead of at byte zero.
-    pub fn rewind_to_record(&mut self, record: u64) -> u64 {
-        let interval = self.interval.max(1);
-        if self.records == 0 {
-            self.last_checkpoint_offset = 0;
-            self.bytes_scanned = 0;
-            self.last_record_end = 0;
-            self.complete = false;
-            return 0;
-        }
-        let target = record.min(self.records - 1);
-        let boundary_record = target / interval * interval;
-        let boundary_checkpoint = (boundary_record / interval) as usize;
-
-        // The checkpoint at `boundary_record` itself is dropped and rebuilt by
-        // the scanner. Retain every earlier checkpoint and make the previous
-        // one the base for the next delta. For the very first checkpoint its
-        // offset is the start of record 0: resuming from there skips any BOM,
-        // root bracket, or whitespace before that record.
-        let boundary_offset = self.checkpoint_offset(boundary_checkpoint).unwrap_or(0);
-        self.deltas.truncate(boundary_checkpoint);
-        self.last_checkpoint_offset = if boundary_checkpoint == 0 {
-            0
-        } else {
-            self.checkpoint_offset(boundary_checkpoint - 1).unwrap_or(0)
-        };
-        self.records = boundary_record;
-        self.bytes_scanned = boundary_offset;
-        self.last_record_end = boundary_offset;
-        self.complete = false;
-        boundary_record
-    }
-
     /// Reads up to `max` consecutive record spans starting at `start_record`.
     ///
     /// Used by the UI to fill a window of rows. Starts from the nearest
@@ -542,38 +498,6 @@ mod tests {
 
         assert!(index.read_spans(&source, 9, 2).unwrap().is_empty());
         assert!(index.read_spans(&source, 0, 0).unwrap().is_empty());
-    }
-
-    #[test]
-    fn rewinding_keeps_the_prefix_and_restarts_at_a_checkpoint() {
-        let json = br#"[ {"n":0},{"n":1},{"n":2},{"n":3},{"n":4},{"n":5},{"n":6} ]"#;
-        let (mut index, spans) = build_index(json, 3);
-        assert_eq!(index.checkpoint_count(), 3); // records 0, 3 and 6
-
-        let first = index.rewind_to_record(4);
-        assert_eq!(first, 3);
-        assert_eq!(index.record_count(), 3);
-        assert!(!index.is_complete());
-        assert_eq!(index.checkpoint_count(), 1);
-        assert_eq!(index.checkpoint_offset(0), Some(spans[0].start));
-        assert_eq!(index.bytes_scanned(), spans[3].start);
-        assert_eq!(index.last_record_end(), spans[3].start);
-
-        let source = MemorySource::shared(json.to_vec());
-        for (number, expected) in spans.iter().enumerate().take(3) {
-            assert_eq!(
-                index.locate(&source, number as u64).unwrap(),
-                Some(*expected)
-            );
-        }
-        assert_eq!(index.locate(&source, 3).unwrap(), None);
-
-        let first = index.rewind_to_record(0);
-        assert_eq!(first, 0);
-        assert_eq!(index.record_count(), 0);
-        assert_eq!(index.checkpoint_count(), 0);
-        assert_eq!(index.bytes_scanned(), spans[0].start);
-        assert_eq!(index.last_record_end(), spans[0].start);
     }
 
     #[test]

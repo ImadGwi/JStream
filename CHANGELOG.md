@@ -4,38 +4,6 @@ All notable changes to JStream are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
-## [1.1.0] - 2026-12-18
-
-### Added
-
-- In-panel record editing: **Edit** opens the selected record's exact JSON text
-  in a selectable text area, with validation, **Confirm save**, **Cancel**, and
-  a cancellable background save with progress. Records up to 4 MiB can be
-  edited; array-root, object-root, and scalar-root structure is preserved and
-  invalid JSON is rejected before writing.
-- Atomic, copy-on-write file replacement: unchanged prefix and suffix bytes are
-  streamed to a temporary file in the same folder, synced, re-checked against
-  the file identity, and renamed over the original, so a failed or cancelled
-  save leaves the original untouched and external changes are never overwritten.
-- Partial sparse-index rebuild after an edit. The index keeps every checkpoint
-  before the edited record, rewinds to the nearest checkpoint at or before it,
-  and re-indexes only that checkpoint block and the following suffix. Record
-  caches, spans, and sidecars are refreshed for the new file identity.
-- App version shown at the bottom right of the status bar and as **JStream
-  version** in **Settings**.
-- Linux release packaging: a `v*` tag runs the Windows and Linux test/build
-  matrix in GitHub Actions and publishes `jstream.exe` plus
-  `jstream-linux-x86_64.tar.gz` and `SHA256SUMS.txt` to the GitHub Release.
-- Linux installation instructions for the prebuilt archive in the README and
-  full documentation.
-
-### Changed
-
-- Scanner resume now preserves scalar-root record spans, allowing a scalar
-  record to be re-indexed correctly after editing.
-- Documentation and release notes describe the edit workflow, index rewind
-  behavior, version display, and Linux packages.
-
 ## [1.0.0] - 2026-12-12
 
 The first public release.
@@ -77,4 +45,3 @@ The first public release.
   MIT OR Apache-2.0 licensing.
 
 [1.0.0]: https://github.com/ImadGwi/JStream/releases/tag/v1.0.0
-[1.1.0]: https://github.com/ImadGwi/JStream/releases/tag/v1.1.0

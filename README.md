@@ -23,9 +23,8 @@
 JStream is a Windows and Linux desktop application for reading JSON files that
 are far too large for a normal editor: 1 GB, 10 GB, 50 GB, or more. It uses
 positional 64-bit file reads, a tolerant streaming scanner, a sparse index, and
-a virtualized native UI. Indexing, record loading, search, conversion, atomic
-record editing, and sidecar writes all happen on background threads, so the
-window stays responsive.
+a virtualized native UI. Indexing, record loading, search, conversion, and
+sidecar writes all happen on background threads, so the window stays responsive.
 
 There is no web view, no browser runtime, and no Electron bundle. JStream is
 written in Rust with `eframe`/`egui`, renders on the GPU, and needs only a single
@@ -33,9 +32,9 @@ written in Rust with `eframe`/`egui`, renders on the GPU, and needs only a singl
 in that executable, so it keeps its Explorer, taskbar, Alt+Tab, and Task Manager
 icon when copied to another machine.
 
-> **Version 1.1.0** — record editing with partial index rebuilds, a visible app
-> version, and Linux release packages. See [`version.md`](version.md) for the
-> version summary and [`CHANGELOG.md`](CHANGELOG.md) for the full release notes.
+> **Version 1.0.0** — the first public release. See
+> [`version.md`](version.md) for the version summary and
+> [`CHANGELOG.md`](CHANGELOG.md) for the full release notes.
 
 ## Why JStream
 
@@ -69,31 +68,8 @@ still runs, with its embedded icon and file-properties metadata intact.
 
 ### Linux
 
-1. Open the [latest release](https://github.com/ImadGwi/JStream/releases/latest).
-2. Download `jstream-linux-x86_64.tar.gz` (built on Ubuntu 24.04 x86_64).
-3. Extract it, make the binary executable, and run it:
-
-   ```sh
-   tar -xzf jstream-linux-x86_64.tar.gz
-   chmod +x jstream
-   ./jstream
-   ```
-
-4. The release binary needs GTK 3 and the usual X11/Wayland client libraries. On
-   Ubuntu 24.04 or newer:
-
-   ```sh
-   sudo apt-get update
-   sudo apt-get install -y libgtk-3-0t64 libxkbcommon-x11-0 \
-     libwayland-client0 libx11-6 libxcursor1 libxi6 libxrandr2 \
-     libxcb-render0 libxcb-shape0 libxcb-xfixes0
-   ```
-
-   Older Ubuntu/Debian releases use `libgtk-3-0` instead of `libgtk-3-0t64`.
-   Other distributions can install their GTK 3 runtime equivalent, or build
-   from source with the instructions in [Build from source](#build-from-source).
-   GitHub Actions builds and uploads both the Windows and Linux packages for
-   every `v*` version tag.
+Build from source with the instructions in [Build from source](#build-from-source),
+or use a release binary if one is published for your distribution.
 
 ### Open a file
 
@@ -166,34 +142,6 @@ Children load on demand, so a record with a huge nested object does not read the
 whole object at once. The **Details** button shows or hides the panel; when
 hidden, the record list uses the full window width.
 
-### Editing a record
-
-JStream can edit one complete top-level record at a time without loading the
-rest of the file into memory:
-
-1. Select a record and click **Edit** in the detail panel. The record's exact
-   JSON text opens in a selectable, scrollable editor.
-2. Edit the text and click **Confirm save**. Invalid JSON is rejected in the
-   editor so you can fix it. For an array-root file the text must be one JSON
-   value; for an object-root file it must stay one `"key": value` member; a
-   scalar-root file stays a single scalar. Records up to 4 MiB can be edited.
-3. Saving streams the unchanged bytes before and after the record into a
-   temporary file beside the original, writes the new record, syncs it, and
-   atomically replaces the original file. Progress is shown and a save can be
-   cancelled; the original file is untouched until the replace step.
-
-Before replacing the file, JStream checks that it has not changed on disk since
-the editor opened, so an external change is never silently overwritten.
-Selection is locked while the editor is open, and saving is offered only after
-indexing has finished.
-
-After a successful save, the sparse index keeps every checkpoint before the
-edited record and drops the ones from the nearest checkpoint at or before it.
-Re-indexing then resumes from that checkpoint and scans only the changed suffix,
-not records 1 through N-1. With the default 1,024-record interval, at most 1,023
-records before the edited record are rescanned along with the suffix. The editor
-then reloads the selected record at its new offset.
-
 ### Copy anything
 
 Every object and array row has a **Copy** button in both the table and the detail
@@ -247,10 +195,7 @@ The status bar reports:
 - conversion progress while NDJSON conversion runs;
 - memory used versus the current budget;
 - the number of records that did not look like valid JSON;
-- the current file path, or how many records are snapshotted for an inactive tab;
-- the running JStream version at the bottom right (`JStream v1.1.0`).
-
-The running version is also shown as **JStream version** in **Settings**.
+- the current file path, or how many records are snapshotted for an inactive tab.
 
 ### Memory settings
 
@@ -339,7 +284,6 @@ The feed contains one release per line:
 
 ```text
 version=1.0.0,date=2026-12-12
-version=1.1.0,date=2026-12-18
 ```
 
 Blank lines and `#` comments are ignored. The app reads every line, selects the
@@ -366,8 +310,8 @@ update `VERSIONS_URL` in `app/src/update.rs`.
 | NDJSON / JSONL | Convert to a JSON array first, then open normally. |
 | Truncated or partly invalid JSON | Indexing continues; bad records are flagged. |
 
-JStream only rewrites the source file when you explicitly use **Edit** and
-**Confirm save**. Compact and pretty-printed JSON are both supported.
+JStream does not modify the source file. Compact and pretty-printed JSON are both
+supported.
 
 ## Keyboard shortcuts
 
@@ -406,14 +350,7 @@ JStream only rewrites the source file when you explicitly use **Edit** and
 7. **Background work.** Indexing, record loading, search, conversion, sidecar
    writes, and the update check all run off the UI thread. The UI repaints only
    while something is in progress.
-8. **Editing.** Validation uses strict streaming JSON deserialization (checking
-   one object member without merging duplicate keys). The file rewrite copies
-   the prefix and suffix in bounded chunks into a temporary file in the same
-   folder, syncs it, re-checks the original's identity, and renames it over the
-   original. The sparse index is rewound to the nearest checkpoint at or before
-   the edited record, so only that record's checkpoint block and the following
-   records are scanned again.
-9. **Update check.** Once per day the app fetches the small plain-text release
+8. **Update check.** Once per day the app fetches the small plain-text release
    feed, parses every line, and compares the highest version with the compiled
    version. The request is bounded by a timeout and failures are silent.
 
@@ -436,13 +373,7 @@ Converted NDJSON files are written beside the input by default. The app-data
 directory is used only when an input has no directory component and no fallback
 folder is configured.
 
-A save writes a temporary `*.jstream-edit-*.tmp` file in the source file's
-folder and removes it if the save fails or is cancelled. After a successful
-save the original is replaced by that temporary file, the old cached sidecar is
-removed, and the rebuilt index is cached under the new file identity.
-
-The source JSON file is only modified by an explicit **Confirm save** in the
-record editor.
+The source JSON file is never modified.
 
 ## Build from source
 
@@ -473,10 +404,7 @@ cargo run --release -p jstream
 Always use `--release`. Debug builds are dramatically slower when scanning large
 files.
 
-The Linux executable is written to `target/release/jstream`. Pushing a `v*` tag
-runs the test matrix on Windows and Linux, builds both release packages, and
-publishes `jstream.exe` plus `jstream-linux-x86_64.tar.gz` to the GitHub
-Release for that tag.
+The Windows executable is written to `target\release\jstream.exe`.
 
 ### Tests and checks
 
@@ -488,18 +416,16 @@ cargo test --all
 
 The suite covers the file source, chunk reader, scanner, sparse index, indexer,
 record store, value and outline handling, memory manager, search (forward and
-backward), settings, session, sidecar, NDJSON converter, atomic record editor,
-partial re-indexing after edits, update feed parsing, and the app's formatting,
-document, and save-lifecycle helpers.
+backward), settings, session, sidecar, NDJSON converter, update feed parsing, and
+the app's formatting and document helpers.
 
 ## Project structure
 
 ```text
-core/      file access, scanner, sparse index, record store, editor, search,
+core/      file access, scanner, sparse index, record store, search,
            memory manager, settings, session, sidecar, NDJSON converter
-app/       native UI, tabs, per-tab store worker, editor panel, search UI,
-           settings, converter UI, session restore, update checker, resources
-.github/   Windows/Linux CI tests and tag-driven release packaging
+app/       native UI, tabs, per-tab store worker, search UI, settings,
+           converter UI, session restore, update checker, Windows resources
 assets/    JStream logo, window icon (PNG), Windows executable icon (ICO)
 docs/      full user guide and build documentation
 versions/  release feed read by the automatic update check
@@ -511,12 +437,7 @@ feature-to-library map, Windows icon-embedding details, and deeper build notes.
 
 ## Limitations
 
-- JStream is a focused record editor, not a full code editor or formatter. It
-  edits one complete top-level record at a time (up to 4 MiB), preserves the
-  top-level container type, and leaves surrounding whitespace and formatting of
-  all other bytes untouched.
-- A save is refused if the file changed externally or in another tab; reload
-  the tab to pick up the new contents.
+- JStream is a viewer, not an editor. It does not rewrite the source file.
 - Top-level arrays and objects are indexed as records. Nested data is explored
   lazily through the tree.
 - Very large records stay collapsed until expanded; this is intentional.

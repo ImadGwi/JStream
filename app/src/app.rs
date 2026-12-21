@@ -8,11 +8,11 @@ use eframe::egui;
 use large_json_core::{
     converted_dir, default_output_path, session_path, settings_path, ConvertConfig, ConvertEvent,
     ConvertEventReceiver, ConvertHandle, ConvertProgress, InvalidLinePolicy, MemoryManager,
-    MemoryPlan, NodeSpan, Outline, RootKind, SearchConfig, SearchEvent, SearchEventReceiver,
-    SearchHandle, SearchProgress, SearchQuery, Session, Settings, TabState, TabUsage, ValueKind,
+    MemoryPlan, NodeSpan, Outline, SearchConfig, SearchEvent, SearchEventReceiver, SearchHandle,
+    SearchProgress, SearchQuery, Session, Settings, TabState, TabUsage, ValueKind,
 };
 
-use crate::document::{Document, EditPhase, ROW_HEIGHT};
+use crate::document::{Document, ROW_HEIGHT};
 use crate::update::{self, UpdateChecker};
 
 /// Records larger than this are matched on raw bytes by search.
@@ -365,19 +365,6 @@ impl ViewerApp {
         for document in &mut self.tabs {
             document.poll_events();
         }
-        if self.search.is_some()
-            && self
-                .tabs
-                .get(self.active)
-                .is_some_and(|document| document.edit.is_some())
-        {
-            self.search_events = None;
-            if let Some(mut handle) = self.search.take() {
-                handle.cancel();
-            }
-            self.search_message =
-                Some("Search cancelled: finish or cancel editing first.".to_string());
-        }
         self.poll_search();
         self.poll_convert();
         self.enforce_memory();
@@ -536,14 +523,6 @@ impl ViewerApp {
 
     fn start_search(&mut self, backward: bool) {
         self.cancel_search();
-        if self
-            .tabs
-            .get(self.active)
-            .is_some_and(|document| document.edit.is_some())
-        {
-            self.search_message = Some("Finish or cancel editing before searching.".to_string());
-            return;
-        }
         let Some(document) = self.tabs.get(self.active) else {
             return;
         };
@@ -1045,9 +1024,6 @@ impl ViewerApp {
             if let Some(error) = &document.error {
                 ui.colored_label(egui::Color32::RED, error);
             }
-            if let Some(notice) = &document.edit_notice {
-                ui.weak(notice);
-            }
         });
         ui.separator();
 
@@ -1113,18 +1089,6 @@ impl ViewerApp {
         };
         let document = &mut self.tabs[index];
 
-        if let Some(record) = document.edit.as_ref().map(|session| session.record) {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(format!("Edit record {}", record + 1));
-                if let Some(session) = &document.edit {
-                    ui.label(human_size(session.span.len()));
-                }
-            });
-            ui.separator();
-            show_edit_panel(ui, document);
-            return;
-        }
-
         let Some(number) = document.selected else {
             ui.label("Select a record to inspect it.");
             return;
@@ -1144,7 +1108,6 @@ impl ViewerApp {
                 ui.colored_label(egui::Color32::from_rgb(230, 160, 40), "incomplete");
             }
         });
-        let mut edit_clicked = false;
         ui.horizontal_wrapped(|ui| {
             if ui.button("Copy value").clicked() {
                 let node = document.root_node(number);
@@ -1157,22 +1120,6 @@ impl ViewerApp {
                     .unwrap_or_else(|| format!("$[{}]", number + 1));
                 ui.ctx().copy_text(path);
             }
-            let can_edit = document.can_edit();
-            let edit_hint = if document.changed {
-                "Reload the file before editing; it changed on disk."
-            } else if !document.progress.complete {
-                "Wait for indexing to finish before editing."
-            } else {
-                "Edit this record's JSON, validate it, and save it in place"
-            };
-            if ui
-                .add_enabled(can_edit, egui::Button::new("Edit"))
-                .on_hover_text(edit_hint)
-                .on_disabled_hover_text(edit_hint)
-                .clicked()
-            {
-                edit_clicked = true;
-            }
             ui.separator();
             ui.weak(
                 document
@@ -1181,15 +1128,7 @@ impl ViewerApp {
                     .unwrap_or_else(|| format!("$[{}]", number + 1)),
             );
         });
-        if edit_clicked {
-            document.start_edit();
-        }
         ui.separator();
-
-        if document.edit.is_some() {
-            show_edit_panel(ui, document);
-            return;
-        }
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1198,71 +1137,61 @@ impl ViewerApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        // Lay out from the right first so the version always sits in the
-        // bottom-right corner, then use the remaining width for status text.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.weak(format!("JStream v{}", update::current_version()))
-                .on_hover_text("Version of this JStream build");
+        let Some(document) = self.tabs.get(self.active) else {
+            return;
+        };
+        let progress = &document.progress;
+
+        ui.horizontal_wrapped(|ui| {
+            if let Some(message) = &progress.failed {
+                ui.colored_label(egui::Color32::RED, message);
+            } else if progress.complete {
+                ui.label(format!(
+                    "Indexed {} records",
+                    format_count(progress.records)
+                ));
+            } else {
+                ui.add(
+                    egui::ProgressBar::new(progress.fraction())
+                        .desired_width(200.0)
+                        .text(format!("{:.1}%", progress.fraction() * 100.0)),
+                );
+                ui.spinner();
+                ui.label(format!("{} records", format_count(progress.records)));
+                ui.label(format!(
+                    "{}/s",
+                    human_size(progress.bytes_per_second() as u64)
+                ));
+                if let Some(seconds) = progress.eta_seconds() {
+                    ui.label(format!("~{} left", format_duration(seconds)));
+                }
+            }
+
             ui.separator();
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let Some(document) = self.tabs.get(self.active) else {
-                        ui.label("Ready");
-                        return;
-                    };
-                    let progress = &document.progress;
-
-                    if let Some(message) = &progress.failed {
-                        ui.colored_label(egui::Color32::RED, message);
-                    } else if progress.complete {
-                        ui.label(format!(
-                            "Indexed {} records",
-                            format_count(progress.records)
-                        ));
-                    } else {
-                        ui.add(
-                            egui::ProgressBar::new(progress.fraction())
-                                .desired_width(200.0)
-                                .text(format!("{:.1}%", progress.fraction() * 100.0)),
-                        );
-                        ui.spinner();
-                        ui.label(format!("{} records", format_count(progress.records)));
-                        ui.label(format!(
-                            "{}/s",
-                            human_size(progress.bytes_per_second() as u64)
-                        ));
-                        if let Some(seconds) = progress.eta_seconds() {
-                            ui.label(format!("~{} left", format_duration(seconds)));
-                        }
-                    }
-
-                    ui.separator();
-                    ui.label(format!(
-                        "Memory {} / {}",
-                        human_size(document.used_bytes()),
-                        human_size(document.budget_limit())
-                    ));
-                    if !document.broken.is_empty() {
-                        ui.separator();
-                        ui.colored_label(
-                            egui::Color32::from_rgb(230, 160, 40),
-                            format!("{} broken", document.broken.len()),
-                        );
-                    }
-                    ui.separator();
-                    if document.snapshot.is_empty() {
-                        ui.label(document.path.display().to_string());
-                    } else {
-                        ui.label(format!(
-                            "{} ({} snapshotted)",
-                            document.path.display(),
-                            document.snapshot.len()
-                        ));
-                    }
-                    ui.separator();
-                    ui.hyperlink_to("Developed by imadGwi", "https://github.com/imadGWI");
-                });
-            });
+            ui.label(format!(
+                "Memory {} / {}",
+                human_size(document.used_bytes()),
+                human_size(document.budget_limit())
+            ));
+            if !document.broken.is_empty() {
+                ui.separator();
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 160, 40),
+                    format!("{} broken", document.broken.len()),
+                );
+            }
+            ui.separator();
+            if document.snapshot.is_empty() {
+                ui.label(document.path.display().to_string());
+            } else {
+                ui.label(format!(
+                    "{} ({} snapshotted)",
+                    document.path.display(),
+                    document.snapshot.len()
+                ));
+            }
+            ui.separator();
+            ui.hyperlink_to("Developed by imadGwi", "https://github.com/imadGWI");
         });
     }
 
@@ -1277,10 +1206,6 @@ impl ViewerApp {
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label("JStream version");
-                ui.label(format!("v{}", update::current_version()));
-                ui.end_row();
-
                 ui.label("Total memory budget");
                 let mut total_mb = self.settings_draft.total_memory_bytes / (1024 * 1024);
                 if ui
@@ -1534,7 +1459,9 @@ impl eframe::App for ViewerApp {
         self.toolbar(ui);
         self.update_banner(ui);
 
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if !self.tabs.is_empty() {
+            egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        }
 
         let show_detail = self.detail_visible
             && self
@@ -1584,7 +1511,6 @@ impl eframe::App for ViewerApp {
 
         let busy = self.tabs.iter().any(|document| document.is_indexing())
             || self.tabs.iter().any(|document| document.is_loading())
-            || self.tabs.iter().any(|document| document.is_editing())
             || self.search.is_some()
             || self.converter.is_some();
         if busy {
@@ -1875,136 +1801,6 @@ fn container_label(kind: ValueKind, outline: Option<&Outline>) -> String {
         format!("{noun}s")
     };
     format!("{} · {count}{more} {plural}", kind.label())
-}
-
-fn show_edit_panel(ui: &mut egui::Ui, document: &mut Document) {
-    let mut confirm = false;
-    let mut cancel = false;
-    let root = document.progress.root;
-    let amber = egui::Color32::from_rgb(230, 160, 40);
-
-    {
-        let Some(session) = document.edit.as_mut() else {
-            return;
-        };
-        match session.phase {
-            EditPhase::Loading => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.weak("Loading record text…");
-                });
-                return;
-            }
-            EditPhase::Failed => {
-                if let Some(error) = &session.error {
-                    ui.colored_label(egui::Color32::RED, error);
-                }
-                ui.add_space(6.0);
-                if ui.button("Close editor").clicked() {
-                    cancel = true;
-                }
-            }
-            EditPhase::Ready => {
-                ui.label(
-                    "Select and edit the JSON text below. Confirm save validates the record, \
-                     writes a temporary copy in the same folder, then atomically replaces the \
-                     original file.",
-                );
-                if root == RootKind::Object {
-                    ui.colored_label(
-                        amber,
-                        "Object-root file: keep exactly one \"key\": value member.",
-                    );
-                }
-                if let Some(error) = &session.error {
-                    ui.colored_label(egui::Color32::RED, error);
-                }
-                if let Some(message) = &session.message {
-                    ui.colored_label(amber, message);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Confirm save").clicked() {
-                        confirm = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                    ui.weak(format!("{} bytes", session.text.len()));
-                });
-                ui.separator();
-
-                let focus = session.focus_requested;
-                session.focus_requested = false;
-                let response = egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .id_salt(("edit-scroll", session.record))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut session.text)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(28),
-                        )
-                    })
-                    .inner;
-                if focus {
-                    response.request_focus();
-                }
-            }
-            EditPhase::Saving => {
-                let (done, total) = session.progress.unwrap_or((0, 0));
-                let fraction = if total > 0 {
-                    (done as f32 / total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                if let Some(message) = &session.message {
-                    ui.colored_label(amber, message);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if session.cancelling {
-                        ui.spinner();
-                        ui.label("Cancelling the save…");
-                    } else if ui.button("Cancel save").clicked() {
-                        cancel = true;
-                    }
-                    ui.weak(
-                        "The original file stays untouched until the temporary copy is complete.",
-                    );
-                });
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(ui.available_width())
-                        .text(format!("Saving… {:.1}%", fraction * 100.0)),
-                );
-                ui.label(format!("{} of {}", human_size(done), human_size(total)));
-                ui.separator();
-
-                let record = session.record;
-                let text = &mut session.text;
-                ui.add_enabled_ui(false, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .id_salt(("edit-saving", record))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(text)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(24),
-                            );
-                        });
-                });
-            }
-        }
-    }
-
-    if confirm {
-        document.confirm_edit();
-    }
-    if cancel {
-        document.cancel_edit();
-    }
 }
 
 fn show_record(ui: &mut egui::Ui, document: &mut Document, number: u64) {
